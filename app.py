@@ -514,7 +514,7 @@ def parse_schedule(schedule_data, date_col_idx):
         email = row[4].strip() if len(row) > 4 else ""
         assignment_str = row[date_col_idx].strip() if len(row) > date_col_idx else ""
         # Dog count is in column BH (index 59)
-        dog_count = int(row[59].strip()) if len(row) > 59 and row[59].strip() else 1
+        dog_count = int(row[59].strip()) if len(row) > 59 and row[59].strip().isdigit() else 1
         dog_name = row[1].strip() if len(row) > 1 else ""
         address = row[0].strip()
 
