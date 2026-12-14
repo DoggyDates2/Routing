@@ -216,6 +216,55 @@ def load_birthdays(_client, sheet_name):
     return out
 
 
+BIRTHDAY_PHOTO_SHEET_ID = st.secrets.get(
+    "birthday_photo_sheet_id", "1AECNsL8BLQJPJzxHQ7Tf9UDTovdLk4kIOcF6mQrC_DM")
+
+
+@st.cache_data(show_spinner=False, ttl=300)
+def load_birthday_photo_ids(_client):
+    """Dog IDs whose birthday picture is already taken: column E of the
+    "Birthdays" tab in the birthday-photo spreadsheet. Any failure returns an
+    empty set, so the cake simply shows as before."""
+    import re
+    try:
+        data = _client.open_by_key(BIRTHDAY_PHOTO_SHEET_ID).worksheet("Birthdays").get_all_values()
+    except Exception:
+        return frozenset()
+    ids = set()
+    for row in data:
+        cell = row[4] if len(row) > 4 else ""
+        for tok in re.split(r"[^0-9A-Za-z]+", cell):
+            if tok:
+                ids.add(tok.lower())
+    return frozenset(ids)
+
+
+class _BdaySyms(dict):
+    """birthday_symbols() result plus the dog IDs that already have a picture."""
+    photo_done = frozenset()
+
+
+def bday_prefix(syms, customer_name, cid):
+    """Emoji prefix for one pickup row. Drops the cake when the dog's ID is in
+    the photo-done list (same effect as column K being filled)."""
+    if not syms:
+        return ""
+    sym = syms.get((customer_name or "").strip().lower(), "")
+    if sym:
+        _c = (cid or "").strip().lower()
+        _done = getattr(syms, "photo_done", ())
+        if _c and (_c in _done or _c.split("-")[0] in _done):
+            sym = sym.replace("🎂", "").lstrip()
+    return sym
+
+
+def load_bday_syms(client, sheet_name, route_date):
+    syms = _BdaySyms(birthday_symbols(load_birthdays(client, sheet_name), route_date))
+    if syms:
+        syms.photo_done = load_birthday_photo_ids(client)
+    return syms
+
+
 def parse_route_date(label):
     """'Thursday July 23' -> date object (current year). None if unparseable."""
     from datetime import datetime, date
@@ -1298,8 +1347,8 @@ def write_results_to_sheet(client, sheet_name, new_results, optimized_drivers, s
 
     # Build new rows with name preservation
     try:
-        _bd_syms = birthday_symbols(load_birthdays(client, sheet_name),
-                                    parse_route_date(selected_date))
+        _bd_syms = load_bday_syms(client, sheet_name,
+                                  parse_route_date(selected_date))
     except Exception:
         _bd_syms = {}
 
@@ -1311,7 +1360,7 @@ def write_results_to_sheet(client, sheet_name, new_results, optimized_drivers, s
         
         dog_name = r.get("Dog Name", "")
         if _bd_syms and r.get("Action", "") == "PICK UP":
-            _s = _bd_syms.get(r.get("Customer Name", "").strip().lower(), "")
+            _s = bday_prefix(_bd_syms, r.get("Customer Name", ""), cid)
             if _s:
                 dog_name = _s + strip_birthday_symbols(dog_name)
 
@@ -1876,8 +1925,8 @@ def _surgical_compute(rows, matrix, driver_name, config, assignments, schedule_l
             )
         _prow = _srg_decorate(make_row(a, tp), cid, "pickup")
         if bday_syms:
-            _cn = schedule_lookup.get(cid, {}).get("customer_name", "").strip().lower()
-            _s = bday_syms.get(_cn, "")
+            _s = bday_prefix(
+                bday_syms, schedule_lookup.get(cid, {}).get("customer_name", ""), cid)
             if _s:
                 _prow[2] = _s + _prow[2]
         prev_name, cost, over = insert(tp, _prow, a["dog_count"], True,
@@ -1943,8 +1992,8 @@ def surgical_apply(client, sheet_name, matrix, driver_name, config, assignments,
     rows = [_swap_bk(list(r) + [""] * (11 - len(r))) for r in data[2:]]
 
     try:
-        _bd_syms = birthday_symbols(load_birthdays(client, sheet_name),
-                                    parse_route_date(selected_date))
+        _bd_syms = load_bday_syms(client, sheet_name,
+                                  parse_route_date(selected_date))
     except Exception:
         _bd_syms = {}
     final_rows, report = _surgical_compute(
