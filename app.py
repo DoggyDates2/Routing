@@ -727,7 +727,14 @@ def derive_groups(assignments, driver_name):
         _pgs = [a["dropoff_group"] for a in driver_dogs if not a.get("is_potty")]
     if not _pgs:
         return []
-    return list(range(min(_pgs), max(_pgs) + 1))
+    # A dog that STAYS past the driver's last pickup group (e.g. a driver whose
+    # group 3 is all "2&3" carry-overs, or an XX3 ride-home) still makes that
+    # later group real. Without this the day ended one trip early: those dogs
+    # were sent home in Trip 3 and the driver showed no group 3 at all.
+    _dgs = [a["dropoff_group"] for a in driver_dogs
+            if not a.get("no_dropoff") and not a.get("is_potty")]
+    _last = max(_pgs + [g for g in _dgs if g <= 3])
+    return list(range(min(_pgs), _last + 1))
 
 
 # =============================================================================
@@ -1111,13 +1118,20 @@ def solve_driver(matrix, driver_name, config, dogs, schedule_lookup):
             )
 
             # Over-assigned leg: relax capacity ONE seat at a time, so the route
-            # runs exactly as tight as physics requires and no tighter
+            # runs exactly as tight as physics requires and no tighter.
+            # If +4 still isn't enough (e.g. a pile of stay-through "2&3" dogs),
+            # NEVER fail the leg: jump to the smallest load that can physically
+            # work (every drop-off before every pickup) and flag it loudly.
+            _need = max(initial_load, initial_load - dogs_being_dropped + dogs_being_picked)
+            _relax = [1, 2, 3, 4] + ([_need - capacity] if _need > capacity + 4 else [])
+            _used_extra = 0
             if result is None:
-                for _extra in (1, 2, 3, 4):
+                for _extra in _relax:
                     result = solve_interleaved_trip(
                         _im, dropoffs, pickups, field, field, capacity + _extra, initial_load, **_front_kw
                     )
                     if result is not None:
+                        _used_extra = _extra
                         break
 
             # Never let the front-seat rule kill a route: drop it, warn, retry
@@ -1126,15 +1140,21 @@ def solve_driver(matrix, driver_name, config, dogs, schedule_lookup):
                     _im, dropoffs, pickups, field, field, capacity, initial_load
                 )
                 if result is None:
-                    for _extra in (1, 2, 3, 4):
+                    for _extra in _relax:
                         result = solve_interleaved_trip(
                             _im, dropoffs, pickups, field, field, capacity + _extra, initial_load
                         )
                         if result is not None:
+                            _used_extra = _extra
                             break
                 if result is not None:
                     _front_warn(f"couldn't order stops to keep only one FRNT dog up front "
                                 f"during groups {prev_group}→{next_group} — check this route by hand.")
+
+            if result and _used_extra > 4:
+                _note_row("⚠️ OVER CAPACITY",
+                          f"Trip {next_group}: {capacity + _used_extra} dogs on board at once "
+                          f"(capacity {capacity}). Route still built — move dogs to another driver.")
 
             if result:
                 route, dist = result
@@ -1225,22 +1245,39 @@ def solve_driver(matrix, driver_name, config, dogs, schedule_lookup):
     # it through all the legs without a row (whatever the cause), force it
     # in at the end of its proper trips with a loud note. Out of order beats
     # left off — always.
-    _routed_ids = {r.get("Customer ID", "") for r in results}
+    # Checked per ACTION: a dog whose pickup leg failed but whose drop-off was
+    # routed (or the reverse) used to count as "routed" and lost that stop.
+    _have_acts = {}
+    for r in results:
+        if r.get("Action") in ("PICK UP", "DROP OFF") and r.get("Customer ID"):
+            _hk = (r["Customer ID"], r["Action"])
+            _have_acts[_hk] = _have_acts.get(_hk, 0) + 1
     for d in customer_dogs:
-        if d["customer_id"] in _routed_ids:
-            continue
-        _inmx = "was in matrix" if d["customer_id"] in matrix else "NOT in matrix at solve time"
-        _note_row("⚠️ UNROUTED — FORCED IN",
-                  f"{d.get('dog_name') or d['customer_id']}: the optimizer produced no "
-                  f"stops for this dog ({_inmx}) — pickup/drop-off appended manually "
-                  f"at the end of its trips. Drive order for it is NOT optimized.")
-        _extra = get_extra_info(d["customer_id"])
         if d.get("is_potty"):
             _acts = [("POTTY", d["pickup_group"])]
+            if (_have_acts.get((d["customer_id"], "PICK UP"))
+                    or _have_acts.get((d["customer_id"], "DROP OFF"))):
+                _acts = []
         else:
             _acts = [] if d.get("no_pickup") else [("PICK UP", d["pickup_group"])]
             if not d.get("no_dropoff"):
                 _acts.append(("DROP OFF", d["dropoff_group"] + 1))
+            _missing = []
+            for _act, _lg in _acts:
+                if _have_acts.get((d["customer_id"], _act), 0) > 0:
+                    _have_acts[(d["customer_id"], _act)] -= 1
+                else:
+                    _missing.append((_act, _lg))
+            _acts = _missing
+        if not _acts:
+            continue
+        _inmx = "was in matrix" if d["customer_id"] in matrix else "NOT in matrix at solve time"
+        _what = " + ".join(a.lower() for a, _ in _acts)
+        _note_row("⚠️ UNROUTED — FORCED IN",
+                  f"{d.get('dog_name') or d['customer_id']}: the optimizer produced no "
+                  f"{_what} for this dog ({_inmx}) — appended manually "
+                  f"at the end of its trip. Drive order for it is NOT optimized.")
+        _extra = get_extra_info(d["customer_id"])
         for _act, _lg in _acts:
             results.append({
                 "Driver": driver_name, "Leg": _lg, "Stop": 999,

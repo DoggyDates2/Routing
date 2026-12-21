@@ -175,7 +175,7 @@ def test_staff_dog_in_missing_group_does_not_matter():
     ("only group 1", [dog("H1", "Rex", 1, 1), dog("H2", "Bo", 1, 1)], [1]),
     ("only groups 2 & 3", [dog("H3", "Zed", 2, 2), dog("H4", "Max", 3, 3)], [2, 3]),
     ("pickups 1 & 2, one dog stays to 3",
-     [dog("H1", "Rex", 1, 1), dog("H3", "Zed", 2, 3)], [1, 2]),
+     [dog("H1", "Rex", 1, 1), dog("H3", "Zed", 2, 3)], [1, 2, 3]),
 ])
 def test_no_gap_drivers_unchanged(label, dogs, expected_groups):
     groups, rows = route(dogs)
@@ -195,12 +195,37 @@ def test_normal_driver_trip_assignments():
     assert trip_of(rows, "H8", "DROP OFF") == [4]   # 1-3 goes home Trip 4
 
 
-def test_trailing_stay_dog_dropped_after_last_pickup_group():
-    """Pickups only in 1 & 2; a 2-3 dog is dropped in Trip 3 (last leg), as before."""
+def test_trailing_stay_dog_goes_home_after_its_last_group():
+    """Pickups only in 1 & 2; a 2-3 dog still plays in group 3, so group 3 is
+    real and the dog goes home in Trip 4 — never in Trip 3 (Dec 21, 2026)."""
     dogs = [dog("H1", "Rex", 1, 1), dog("H3", "Zed", 2, 3)]
     groups, rows = route(dogs)
-    assert groups == [1, 2]
-    assert trip_of(rows, "H3", "DROP OFF") == [3]
+    assert groups == [1, 2, 3]
+    assert trip_of(rows, "H3", "DROP OFF") == [4]
+
+
+def test_group3_made_only_of_2and3_dogs():
+    """The Dec 21 case: no fresh group-3 pickups, a pile of 2&3 dogs. Group 3
+    must exist; group-2-only dogs go home Trip 3, the 2&3 dogs in Trip 4."""
+    dogs = [dog("H1", "Rex", 1, 1), dog("H2", "Bo", 2, 2),
+            dog("H3", "Zed", 2, 3), dog("H4", "Max", 2, 3), dog("H5", "Lu", 2, 3)]
+    groups, rows = route(dogs)
+    assert groups == [1, 2, 3]
+    assert trip_of(rows, "H2", "DROP OFF") == [3]
+    for cid in ("H3", "H4", "H5"):
+        assert trip_of(rows, cid, "PICK UP") == [2]
+        assert trip_of(rows, cid, "DROP OFF") == [4], f"{cid} sent home before group 3"
+    assert_every_dog_routed_once(rows, dogs)
+
+
+def test_last_pickup_group_2_with_only_2and3_dogs():
+    """A 10AM driver whose dogs are ALL 2&3: day runs Trip 2 pickups, Trip 4 drops."""
+    dogs = [dog("H3", "Zed", 2, 3), dog("H4", "Max", 2, 3)]
+    groups, rows = route(dogs)
+    assert groups == [2, 3]
+    for cid in ("H3", "H4"):
+        assert trip_of(rows, cid, "DROP OFF") == [4]
+    assert_every_dog_routed_once(rows, dogs)
 
 
 # ---------------------------------------------------------------------------
@@ -370,3 +395,50 @@ def test_potty_not_in_checklist():
     rows = route(BASE() + [pottydog("H6", 2)])[1]
     ck = APP.build_driver_checklist(rows)
     assert not any("Potty2" in row[0] for row in ck), ck
+
+
+# ---------------------------------------------------------------------------
+# Overloaded stay-through dogs (Dec 21, 2026): a pile of "2&3" dogs must never
+# blank out a trip. The leg is still built, flagged, and nobody loses a stop.
+# ---------------------------------------------------------------------------
+def _pd(rows, dogs):
+    for d in dogs:
+        assert len(trip_of(rows, d["customer_id"], "PICK UP")) == 1, d["dog_name"]
+        assert len(trip_of(rows, d["customer_id"], "DROP OFF")) == 1, d["dog_name"]
+
+
+def test_pile_of_2and3_dogs_never_fails_a_leg():
+    """18 seats of 2&3 dogs on an 8-seat van (more than capacity + 4)."""
+    dogs = [dog("H1", "Rex", 1, 1), dog("H8", "Kai", 3, 3)] + \
+           [dog(f"H{i}", f"S{i}", 2, 3, cnt=3) for i in (2, 3, 4, 5, 6, 7)]
+    groups, rows = route(dogs)
+    assert groups == [1, 2, 3]
+    assert not [r for r in rows if "FAILED" in str(r["Action"])]
+    assert [r for r in rows if r["Action"] == "⚠️ OVER CAPACITY"]
+    _pd(rows, dogs)
+    for i in (2, 3, 4, 5, 6, 7):
+        assert trip_of(rows, f"H{i}", "PICK UP") == [2]
+        assert trip_of(rows, f"H{i}", "DROP OFF") == [4]
+
+
+def test_mild_overload_still_relaxes_one_seat_at_a_time():
+    """10 seats of 2&3 dogs (+1 group-3 pickup) on an 8-seat van: fits inside +4,
+    so no new warning row and the load is exactly what physics needs (11)."""
+    dogs = [dog("H1", "Rex", 1, 1), dog("H8", "Kai", 3, 3)] + \
+           [dog(f"H{i}", f"S{i}", 2, 3, cnt=2) for i in (2, 3, 4, 5, 6)]
+    _, rows = route(dogs)
+    assert not [r for r in rows if str(r["Action"]).startswith("⚠")]
+    assert max(r["Dogs on Board"] for r in rows if isinstance(r["Dogs on Board"], int)) <= 11
+    _pd(rows, dogs)
+
+
+def test_failed_leg_still_forces_in_the_pickups(monkeypatch):
+    """If a middle leg ever fails outright, its pickups are forced in even
+    though the same dogs have drop-off rows later (they used to vanish)."""
+    monkeypatch.setattr(APP, "solve_interleaved_trip", lambda *a, **k: None)
+    dogs = [dog("H1", "Rex", 1, 1), dog("H3", "Zed", 2, 3), dog("H4", "Max", 2, 3),
+            dog("H5", "Lu", 3, 3)]
+    _, rows = route(dogs)
+    _pd(rows, dogs)
+    assert trip_of(rows, "H3", "PICK UP") == [2]
+    assert trip_of(rows, "H1", "DROP OFF") == [2]
